@@ -4,12 +4,14 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    $manifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot '../module/sftp.psd1')
     $manifestPath = Join-Path $PSScriptRoot '../output/sftp.psd1'
     Import-Module $manifestPath -Force
     # Every shipped assembly is a maintenance and security commitment: adding one must be deliberate.
     $allowedAssemblies = @(
         'sftp.dll'
         'sftp.ALC.dll'
+        'sftp.TestServer.dll'
         'Renci.SshNet.dll'
         'BouncyCastle.Cryptography.dll'
         'Microsoft.Extensions.Logging.Abstractions.dll'
@@ -19,8 +21,8 @@ BeforeAll {
 
 Describe 'Module exports and packaging' {
     It 'Exports exactly the documented cmdlets' {
-        (Test-ModuleManifest $manifestPath).ExportedCmdlets.Count | Should -Be 23
-        @(Get-Command -Module sftp -CommandType Cmdlet).Count | Should -Be 23
+        (Test-ModuleManifest $manifestPath).ExportedCmdlets.Count | Should -Be $manifest.CmdletsToExport.Count
+        @(Get-Command -Module sftp -CommandType Cmdlet).Count | Should -Be $manifest.CmdletsToExport.Count
     }
 
     It 'Exports <CommandName> through the private assembly context' -ForEach $commandCases {

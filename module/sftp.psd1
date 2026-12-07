@@ -34,6 +34,8 @@
         'Set-SftpPermission'
         'Get-SftpDiskSpace'
         'Sync-SftpFolder'
+        'Start-SftpTestServer'
+        'Stop-SftpTestServer'
     )
     AliasesToExport      = @()
     VariablesToExport    = @()

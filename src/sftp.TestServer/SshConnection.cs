@@ -20,6 +20,8 @@ internal sealed class SshConnection : IDisposable {
     private readonly NetworkStream _stream;
     private readonly ServerOptions _options;
     private readonly Lock _sendLock = new();
+    private readonly Queue<byte[]> _deferredPackets = new();
+    private bool _keyExchangeInProgress;
     private readonly ConcurrentDictionary<uint, Channel> _channels = new();
     private byte[] _sessionId = [];
     private string _clientVersion = "";
@@ -34,6 +36,8 @@ internal sealed class SshConnection : IDisposable {
     private uint _nextChannel;
     private string _user = "";
     private bool _authenticated;
+    private bool _keyboardPending;
+    private int _disposed;
 
     public SshConnection(Socket socket, ServerOptions options) {
         _socket = socket;
@@ -53,12 +57,14 @@ internal sealed class SshConnection : IDisposable {
                 }
             }
         }
-        catch (Exception error) when (error is IOException or SocketException or EndOfStreamException or CryptographicException or ObjectDisposedException) {
+        catch (Exception error) when (error is IOException or SocketException or CryptographicException or ObjectDisposedException or ArgumentException or IndexOutOfRangeException or OverflowException or KeyNotFoundException) {
             // The client went away or sent garbage; either way this connection is over.
         }
         finally {
             foreach (Channel channel in _channels.Values) {
                 channel.Input.Complete();
+                channel.Close();
+                channel.WaitForExit();
             }
 
             Dispose();
@@ -66,9 +72,16 @@ internal sealed class SshConnection : IDisposable {
     }
 
     public void Dispose() {
-        _encrypt?.Dispose();
-        _decrypt?.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) { return; }
         _stream.Dispose();
+        foreach (Channel channel in _channels.Values) {
+            channel.Input.Complete();
+            channel.Close();
+        }
+        lock (_sendLock) {
+            _encrypt?.Dispose();
+            _decrypt?.Dispose();
+        }
     }
 
     private string ReadVersionLine() {
@@ -124,12 +137,19 @@ internal sealed class SshConnection : IDisposable {
 
         _receiveSequence++;
         int padding = body[0];
+        if (padding < 4 || padding >= length - 1) { throw new IOException("Invalid SSH padding."); }
 
         return body.AsSpan(1, length - 1 - padding).ToArray();
     }
 
     internal void SendPacket(byte[] payload) {
         lock (_sendLock) {
+            // Channel workers must not insert application traffic between KEXINIT
+            // and NEWKEYS. Defer it rather than blocking a worker needed by shutdown.
+            if (_keyExchangeInProgress && payload[0] >= 50) {
+                _deferredPackets.Enqueue(payload);
+                return;
+            }
             int block = _encrypt is null ? 8 : 16;
             // Without encryption the length field counts toward block alignment; with AES-GCM it does not.
             int lengthCounted = _encrypt is null ? 4 : 0;
@@ -181,6 +201,7 @@ internal sealed class SshConnection : IDisposable {
                 return true;
             case SshMessage.KexInit:
                 _clientKexInit = payload;
+                if (_sessionId.Length != 0) { SendKexInit(); }
                 return true;
             case SshMessage.KexEcdhInit:
                 KeyExchange(reader.ReadBinary());
@@ -234,7 +255,10 @@ internal sealed class SshConnection : IDisposable {
             .Boolean(false)
             .UInt32(0)
             .ToArray();
-        SendPacket(_serverKexInit);
+        lock (_sendLock) {
+            _keyExchangeInProgress = true;
+            SendPacket(_serverKexInit);
+        }
     }
 
     private void KeyExchange(byte[] clientPublic) {
@@ -268,48 +292,67 @@ internal sealed class SshConnection : IDisposable {
             .String("ecdsa-sha2-nistp256")
             .Binary(new SshWriter().MPInt(signature.AsSpan(0, 32)).MPInt(signature.AsSpan(32, 32)).ToArray())
             .ToArray();
-        SendPacket(new SshWriter()
-            .Byte(SshMessage.KexEcdhReply)
-            .Binary(hostKey)
-            .Binary(serverPublic)
-            .Binary(signatureBlob)
-            .ToArray());
-        SendPacket([SshMessage.NewKeys]);
-
         byte[] Derive(char letter) => SHA256.HashData([.. sharedSecret, .. exchangeHash, (byte)letter, .. _sessionId]);
-        _decryptNonce = Derive('A')[..12];
-        _encryptNonce = Derive('B')[..12];
-        // The client switches keys after its own NEWKEYS, which arrives next; the first encrypted packet follows it.
-        byte[] newKeys = ReadPacket();
-        if (newKeys[0] != SshMessage.NewKeys) {
-            throw new IOException("Expected NEWKEYS.");
+        lock (_sendLock) {
+            SendPacket(new SshWriter()
+                .Byte(SshMessage.KexEcdhReply)
+                .Binary(hostKey)
+                .Binary(serverPublic)
+                .Binary(signatureBlob)
+                .ToArray());
+            SendPacket([SshMessage.NewKeys]);
+            // NEWKEYS itself uses the old outbound key and nonce. The next packet
+            // uses the new pair; switching both under the send lock is atomic.
+            _encrypt?.Dispose();
+            _encrypt = new AesGcm(Derive('D'), 16);
+            _encryptNonce = Derive('B')[..12];
         }
 
-        _decrypt = new AesGcm(Derive('C'), 16);
-        _encrypt = new AesGcm(Derive('D'), 16);
+        var pending = new List<byte[]>();
+        byte[] received;
+        while ((received = ReadPacket())[0] != SshMessage.NewKeys) {
+            // In-flight application packets still use the old receive state.
+            if (received[0] == SshMessage.Disconnect || received[0] is >= 20 and <= 49) {
+                throw new IOException("Expected NEWKEYS.");
+            }
+            pending.Add(received);
+        }
+        lock (_sendLock) {
+            _decrypt?.Dispose();
+            _decrypt = new AesGcm(Derive('C'), 16);
+            _decryptNonce = Derive('A')[..12];
+            _keyExchangeInProgress = false;
+            while (_deferredPackets.TryDequeue(out byte[]? packet)) { SendPacket(packet); }
+        }
+        foreach (byte[] packet in pending) {
+            if (!Handle(packet)) { throw new IOException("Connection closed during key exchange."); }
+        }
     }
 
     // ---------------------------------------------------------------- authentication
 
     private void Authenticate(SshReader reader) {
+        _keyboardPending = false;
+        if (_decrypt is null) { throw new IOException("Authentication requires key exchange."); }
         string user = reader.ReadString();
         reader.ReadString();
         string method = reader.ReadString();
         bool userOk = user == _options.User;
         switch (method) {
             case "password" when userOk: {
-                reader.ReadBoolean();
-                string password = reader.ReadString();
-                if (_options.Password is not null && password == _options.Password) {
-                    Succeed(user);
+                    reader.ReadBoolean();
+                    string password = reader.ReadString();
+                    if (_options.Password is not null && password == _options.Password) {
+                        Succeed(user);
 
-                    return;
+                        return;
+                    }
+
+                    break;
                 }
-
-                break;
-            }
             case "keyboard-interactive" when userOk && _options.Password is not null:
                 _user = user;
+                _keyboardPending = true;
                 SendPacket(new SshWriter()
                     .Byte(SshMessage.UserAuthInfoRequest)
                     .String("")
@@ -322,48 +365,50 @@ internal sealed class SshConnection : IDisposable {
 
                 return;
             case "publickey" when userOk: {
-                bool hasSignature = reader.ReadBoolean();
-                string algorithm = reader.ReadString();
-                byte[] blob = reader.ReadBinary();
-                bool authorized = algorithm == "ecdsa-sha2-nistp256" && _options.AuthorizedKeys.Any(key => key.AsSpan().SequenceEqual(blob));
-                if (!authorized) {
+                    bool hasSignature = reader.ReadBoolean();
+                    string algorithm = reader.ReadString();
+                    byte[] blob = reader.ReadBinary();
+                    bool authorized = algorithm == "ecdsa-sha2-nistp256" && _options.AuthorizedKeys.Any(key => key.AsSpan().SequenceEqual(blob));
+                    if (!authorized) {
+                        break;
+                    }
+
+                    if (!hasSignature) {
+                        SendPacket(new SshWriter().Byte(SshMessage.UserAuthPkOk).String(algorithm).Binary(blob).ToArray());
+
+                        return;
+                    }
+
+                    byte[] signature = reader.ReadBinary();
+                    byte[] signed = new SshWriter()
+                        .Binary(_sessionId)
+                        .Byte(SshMessage.UserAuthRequest)
+                        .String(user)
+                        .String("ssh-connection")
+                        .String("publickey")
+                        .Boolean(true)
+                        .String(algorithm)
+                        .Binary(blob)
+                        .ToArray();
+                    if (VerifyEcdsa(blob, signature, signed)) {
+                        Succeed(user);
+
+                        return;
+                    }
+
                     break;
                 }
-
-                if (!hasSignature) {
-                    SendPacket(new SshWriter().Byte(SshMessage.UserAuthPkOk).String(algorithm).Binary(blob).ToArray());
-
-                    return;
-                }
-
-                byte[] signature = reader.ReadBinary();
-                byte[] signed = new SshWriter()
-                    .Binary(_sessionId)
-                    .Byte(SshMessage.UserAuthRequest)
-                    .String(user)
-                    .String("ssh-connection")
-                    .String("publickey")
-                    .Boolean(true)
-                    .String(algorithm)
-                    .Binary(blob)
-                    .ToArray();
-                if (VerifyEcdsa(blob, signature, signed)) {
-                    Succeed(user);
-
-                    return;
-                }
-
-                break;
-            }
         }
 
         Fail();
     }
 
     private void KeyboardInteractiveResponse(SshReader reader) {
+        if (!_keyboardPending) { Fail(); return; }
+        _keyboardPending = false;
         uint count = reader.ReadUInt32();
         string response = count > 0 ? reader.ReadString() : "";
-        if (response == _options.Password) {
+        if (count == 1 && response == _options.Password) {
             Succeed(_user);
         }
         else {
@@ -425,6 +470,7 @@ internal sealed class SshConnection : IDisposable {
 
         uint id = _nextChannel++;
         var channel = new Channel(this, id, peer, window, Math.Min(maxPacket, MaxPacket), InitialWindow);
+        channel.OnClose = tcp.Dispose;
         _channels[id] = channel;
         SendPacket(new SshWriter().Byte(SshMessage.ChannelOpenConfirmation).UInt32(peer).UInt32(id).UInt32(InitialWindow).UInt32(MaxPacket).ToArray());
         channel.Start(_ => Relay(channel, tcp));
@@ -441,7 +487,7 @@ internal sealed class SshConnection : IDisposable {
                         network.Write(buffer, 0, read);
                     }
 
-                    tcp.Client.Shutdown(SocketShutdown.Send);
+                    tcp.Client?.Shutdown(SocketShutdown.Send);
                 }
                 catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException) {
                     // Either side went away.
@@ -467,51 +513,51 @@ internal sealed class SshConnection : IDisposable {
     private bool HandleChannelMessage(byte message, SshReader reader) {
         switch (message) {
             case SshMessage.ChannelOpen: {
-                string type = reader.ReadString();
-                uint peer = reader.ReadUInt32();
-                uint window = reader.ReadUInt32();
-                uint maxPacket = reader.ReadUInt32();
-                if (type == "direct-tcpip") {
-                    OpenForward(reader, peer, window, maxPacket);
+                    string type = reader.ReadString();
+                    uint peer = reader.ReadUInt32();
+                    uint window = reader.ReadUInt32();
+                    uint maxPacket = reader.ReadUInt32();
+                    if (type == "direct-tcpip") {
+                        OpenForward(reader, peer, window, maxPacket);
+
+                        return true;
+                    }
+
+                    if (type != "session") {
+                        SendPacket(new SshWriter().Byte(SshMessage.ChannelOpenFailure).UInt32(peer).UInt32(3).String("Only session and direct-tcpip channels.").String("").ToArray());
+
+                        return true;
+                    }
+
+                    uint id = _nextChannel++;
+                    _channels[id] = new Channel(this, id, peer, window, Math.Min(maxPacket, MaxPacket), InitialWindow);
+                    SendPacket(new SshWriter().Byte(SshMessage.ChannelOpenConfirmation).UInt32(peer).UInt32(id).UInt32(InitialWindow).UInt32(MaxPacket).ToArray());
 
                     return true;
                 }
-
-                if (type != "session") {
-                    SendPacket(new SshWriter().Byte(SshMessage.ChannelOpenFailure).UInt32(peer).UInt32(3).String("Only session and direct-tcpip channels.").String("").ToArray());
-
-                    return true;
-                }
-
-                uint id = _nextChannel++;
-                _channels[id] = new Channel(this, id, peer, window, Math.Min(maxPacket, MaxPacket), InitialWindow);
-                SendPacket(new SshWriter().Byte(SshMessage.ChannelOpenConfirmation).UInt32(peer).UInt32(id).UInt32(InitialWindow).UInt32(MaxPacket).ToArray());
-
-                return true;
-            }
             case SshMessage.ChannelRequest: {
-                Channel channel = _channels[reader.ReadUInt32()];
-                string request = reader.ReadString();
-                bool wantReply = reader.ReadBoolean();
-                bool ok = request switch {
-                    "subsystem" => channel.Start(reader.ReadString() == "sftp" ? channel => new SftpSubsystem(channel, _options).Run() : null),
-                    "exec" => channel.Start(Scp.Create(reader.ReadString(), _options)),
-                    _ => false,
-                };
-                if (wantReply) {
-                    SendPacket(new SshWriter().Byte(ok ? SshMessage.ChannelSuccess : SshMessage.ChannelFailure).UInt32(channel.Peer).ToArray());
+                    Channel channel = _channels[reader.ReadUInt32()];
+                    string request = reader.ReadString();
+                    bool wantReply = reader.ReadBoolean();
+                    bool ok = request switch {
+                        "subsystem" => channel.Start(reader.ReadString() == "sftp" && _options.SftpEnabled ? channel => new SftpSubsystem(channel, _options).Run() : null),
+                        "exec" => channel.Start(Scp.Create(reader.ReadString(), _options)),
+                        _ => false,
+                    };
+                    if (wantReply) {
+                        SendPacket(new SshWriter().Byte(ok ? SshMessage.ChannelSuccess : SshMessage.ChannelFailure).UInt32(channel.Peer).ToArray());
+                    }
+
+                    return true;
                 }
-
-                return true;
-            }
             case SshMessage.ChannelData: {
-                Channel channel = _channels[reader.ReadUInt32()];
-                byte[] data = reader.ReadBinary();
-                channel.Input.Write(data);
-                channel.Consumed((uint)data.Length);
+                    Channel channel = _channels[reader.ReadUInt32()];
+                    byte[] data = reader.ReadBinary();
+                    channel.Input.Write(data);
+                    channel.Consumed((uint)data.Length);
 
-                return true;
-            }
+                    return true;
+                }
             case SshMessage.ChannelWindowAdjust:
                 _channels[reader.ReadUInt32()].AddWindow(reader.ReadUInt32());
 
@@ -521,15 +567,15 @@ internal sealed class SshConnection : IDisposable {
 
                 return true;
             case SshMessage.ChannelClose: {
-                uint id = reader.ReadUInt32();
-                if (_channels.TryRemove(id, out Channel? channel)) {
-                    channel.Input.Complete();
-                    channel.Close();
-                    channel.End(eof: false);
-                }
+                    uint id = reader.ReadUInt32();
+                    if (_channels.TryRemove(id, out Channel? channel)) {
+                        channel.Input.Complete();
+                        channel.Close();
+                        channel.End(eof: false);
+                    }
 
-                return true;
-            }
+                    return true;
+                }
             default:
                 SendPacket(new SshWriter().Byte(SshMessage.Unimplemented).UInt32(_receiveSequence - 1).ToArray());
 
@@ -546,6 +592,10 @@ internal sealed class Channel(SshConnection connection, uint id, uint peer, uint
     private uint _consumed;
     private bool _closed;
     private int _closeSent;
+    private Thread? _thread;
+    private int _cleanup;
+
+    public Action? OnClose { get; set; }
 
     public uint Id { get; } = id;
 
@@ -555,7 +605,7 @@ internal sealed class Channel(SshConnection connection, uint id, uint peer, uint
 
     /// <summary>Runs the channel's program on its own thread so the connection can keep reading window adjustments.</summary>
     public bool Start(Action<Channel>? program) {
-        if (program is null) {
+        if (program is null || _thread is not null) {
             return false;
         }
 
@@ -563,10 +613,13 @@ internal sealed class Channel(SshConnection connection, uint id, uint peer, uint
             try {
                 program(this);
             }
-            catch (Exception error) when (error is IOException or EndOfStreamException or ObjectDisposedException or SocketException) {
+            catch (Exception error) when (error is IOException or ObjectDisposedException or SocketException or ArgumentException or IndexOutOfRangeException or OverflowException or KeyNotFoundException or UnauthorizedAccessException or FormatException or InvalidOperationException) {
                 // Connection dropped mid-command.
+                try { Exit(1); }
+                catch (Exception closeError) when (closeError is IOException or SocketException or ObjectDisposedException) { }
             }
         }) { IsBackground = true, Name = "channel " + Id };
+        _thread = thread;
         thread.Start();
 
         return true;
@@ -646,6 +699,11 @@ internal sealed class Channel(SshConnection connection, uint id, uint peer, uint
             _closed = true;
             Monitor.PulseAll(_windowLock);
         }
+        if (Interlocked.Exchange(ref _cleanup, 1) == 0) { OnClose?.Invoke(); }
+    }
+
+    public void WaitForExit() {
+        if (_thread is not null && _thread != Thread.CurrentThread) { _thread.Join(TimeSpan.FromSeconds(5)); }
     }
 }
 
@@ -656,9 +714,8 @@ internal sealed class BlockingStream {
     private int _offset;
 
     public void Write(byte[] data) {
-        if (!_chunks.IsAddingCompleted) {
-            _chunks.Add(data);
-        }
+        try { _chunks.Add(data); }
+        catch (InvalidOperationException) { /* Channel closed concurrently. */ }
     }
 
     public void Complete() => _chunks.CompleteAdding();

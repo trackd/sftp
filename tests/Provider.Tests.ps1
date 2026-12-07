@@ -165,13 +165,19 @@ Describe 'Sftp drives' -Tag Integration {
         try {
             Push-Location sftptest:\places
             try {
-                (Send-SftpFile -LiteralPath $file -Force).Destination | Should -Be "$remote/places/into-location.txt"
-                (Send-SftpFile -Session upload-elsewhere -LiteralPath $file -Force).Destination | Should -Be "$($other.HomeDirectory.TrimEnd('/'))/into-location.txt"
+                $sent = Send-SftpFile -LiteralPath $file -Force -ErrorAction Stop
+                $sent.Success | Should -BeTrue
+                $sent.Destination | Should -Be "$remote/places/into-location.txt"
+                $sent = Send-SftpFile -Session upload-elsewhere -LiteralPath $file -Force -ErrorAction Stop
+                $sent.Success | Should -BeTrue
+                $sent.Destination | Should -Be "$($other.HomeDirectory.TrimEnd('/'))/into-location.txt"
             }
             finally {
                 Pop-Location
             }
-            (Send-SftpFile -LiteralPath $file -Force).Destination | Should -Be "$($other.HomeDirectory.TrimEnd('/'))/into-location.txt"
+            $sent = Send-SftpFile -LiteralPath $file -Force -ErrorAction Stop
+            $sent.Success | Should -BeTrue
+            $sent.Destination | Should -Be "$($other.HomeDirectory.TrimEnd('/'))/into-location.txt"
         }
         finally {
             Remove-SftpFile -Session main -Path "$($session.HomeDirectory.TrimEnd('/'))/into-location.txt" -Confirm:$false -ErrorAction SilentlyContinue

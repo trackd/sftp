@@ -2,6 +2,15 @@
 <Configuration>
   <ViewDefinitions>
     <View>
+      <Name>sftp.SshCommandOutput</Name>
+      <ViewSelectedBy><TypeName>sftp.SshCommandOutput</TypeName></ViewSelectedBy>
+      <CustomControl>
+        <CustomEntries>
+          <CustomEntry><CustomItem><ExpressionBinding><PropertyName>Text</PropertyName></ExpressionBinding></CustomItem></CustomEntry>
+        </CustomEntries>
+      </CustomControl>
+    </View>
+    <View>
       <Name>sftp.SftpItem</Name>
       <ViewSelectedBy>
         <TypeName>sftp.SftpItem</TypeName>

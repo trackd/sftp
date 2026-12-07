@@ -202,7 +202,7 @@ Describe 'SFTP file operations' -Tag Integration {
     }
 }
 
-Describe 'SCP transfers' -Tag Integration {
+Describe 'SCP transfers' -Tag Integration, Scp {
     BeforeAll {
         $scpLocal = Join-Path $TestDrive 'scp'
         $scpDownload = Join-Path $TestDrive 'scp-download'
@@ -235,6 +235,9 @@ Describe 'Behaviour that needs the bundled test server' -Tag Integration -Skip:$
 
     It 'Asks for the passphrase of an encrypted key' {
         { Connect-SftpServer @server -UserName $testServer.UserName -KeyFile $testServer.EncryptedKeyFile -HostKeyFingerprint $hostKey.Fingerprint -ErrorAction Stop } |
+            Should -Throw -ErrorId 'KeyPassphraseRequired,sftp.Commands.ConnectSftpServerCommand'
+        $encryptedText = ConvertTo-SecureString (Get-Content -LiteralPath $testServer.EncryptedKeyFile -Raw) -AsPlainText -Force
+        { Connect-SftpServer @server -UserName $testServer.UserName -PrivateKey $encryptedText -HostKeyFingerprint $hostKey.Fingerprint -ErrorAction Stop } |
             Should -Throw -ErrorId 'KeyPassphraseRequired,sftp.Commands.ConnectSftpServerCommand'
     }
 
@@ -282,7 +285,8 @@ Describe 'Choosing how to check the host key' -Tag Integration {
         $first.HostKeyVerification | Should -Be 'KnownHostsAdded'
         $warning[0] | Should -BeLike 'Added *'
         Disconnect-SftpServer -Session $first
-        (Get-Content -LiteralPath $knownHosts) | Should -BeLike "``[$($server.HostName)``]:$($server.Port) ecdsa-sha2-nistp256 *"
+        $keyType = if ($hostKey.KeyType) { $hostKey.KeyType } else { $hostKey.Algorithm }
+        (Get-Content -LiteralPath $knownHosts) | Should -BeLike "``[$($server.HostName)``]:$($server.Port) $keyType *"
 
         $second = Connect-SftpServer @server -Credential $credential -KnownHostsFile $knownHosts -WarningVariable warning
         $second.HostKeyVerification | Should -Be 'KnownHosts'
@@ -384,7 +388,7 @@ Describe 'Pipelines, wildcards and literal paths' -Tag Integration {
         $down.LocalPath | Should -Be (Join-Path $download 'one.csv')
     }
 
-    It 'Uploads with SCP using wildcards and literal paths' {
+    It 'Uploads with SCP using wildcards and literal paths' -Tag Scp {
         (Send-ScpFile -Session $session -Path (Join-Path $upload '*.csv') -Destination $dir).Count | Should -Be 2
         (Get-ChildItem -LiteralPath $upload | Where-Object Name -EQ 'a[1].txt' | Send-ScpFile -Session $session -Destination $dir).Success | Should -BeTrue
         (Get-SftpFile -Session $session -LiteralPath "$dir/a[1].txt" | Receive-ScpFile -Session $session -Destination $download).Success | Should -BeTrue
@@ -695,7 +699,7 @@ Describe 'Folders, contents and commands' -Tag Integration {
         (Get-SftpFile -Session $session -Path "$base/*.txt" | Get-SftpContent) | Should -Be @('one', 'two', 'three')
     }
 
-    It 'Runs commands and reports output, errors and exit codes' {
+    It 'Runs commands and reports output, errors and exit codes' -Tag SshExec {
         $ok = Invoke-SshCommand -Session $session -Command 'echo hello world'
         $ok.Output | Should -BeExactly "hello world`n"
         $ok.ExitStatus | Should -Be 0

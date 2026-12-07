@@ -29,6 +29,23 @@ Describe 'One-shot transfers' -Tag Integration {
         (Get-SftpSession | Where-Object IsCurrent).Name | Should -Be 'main'
     }
 
+    It 'Uses explicit SSH config options for both one-shot transfer directions' {
+        $configPath = Join-Path $TestDrive 'transfer-config'
+        @"
+Host transfer-alias
+    HostName $($testServer.HostName)
+    Port $($testServer.Port)
+    ConnectTimeout 5
+    ServerAliveInterval 1
+"@ | Set-Content $configPath
+        $options = @{ HostName = 'transfer-alias'; ConfigFile = $configPath; Credential = $credential; HostKeyFingerprint = $hostKey.Fingerprint }
+        (Send-SftpFile @options -Path $file -Destination "$remote/config-transfer.txt").Success | Should -BeTrue
+        $destination = Join-Path $TestDrive 'config-back.txt'
+        (Receive-SftpFile @options -Path "$remote/config-transfer.txt" -Destination $destination -KeepAliveInterval 0).Success | Should -BeTrue
+        Get-Content $destination | Should -Be 'once'
+        (Get-SftpSession | Where-Object IsCurrent).Name | Should -Be 'main'
+    }
+
     It 'Closes its session when the transfer fails' {
         $before = @(Get-SftpSession).Count
         $result = Receive-SftpFile @connect -Path "$remote/missing.txt" -Destination $TestDrive -ErrorAction SilentlyContinue
