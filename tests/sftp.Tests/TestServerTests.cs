@@ -87,6 +87,32 @@ public sealed class TestServerTests {
     }
 
     [TestMethod]
+    public void DescendantRenameLeavesTheExistingDestinationIntact() {
+        _client.CreateDirectory("/source");
+        _client.CreateDirectory("/source/child");
+        _client.WriteAllText("/source/keep", "preserved");
+        Assert.Throws<SshException>(() => _client.RenameFile("/source", "/source/child", isPosix: true));
+        Assert.IsTrue(_client.Exists("/source/child"));
+        Assert.AreEqual("preserved", _client.ReadAllText("/source/keep"));
+    }
+
+    [TestMethod]
+    public void RenamingCaseAliasesPreservesSourceAndReplacesTargetPermissions() {
+        _client.WriteAllText("/Source", "source");
+        _client.WriteAllText("/Target", "target");
+        _client.ChangePermissions("/Source", 400);
+        _client.ChangePermissions("/Target", 0);
+        string source = OperatingSystem.IsWindows() ? "/source" : "/Source";
+        string target = OperatingSystem.IsWindows() ? "/target" : "/Target";
+        _client.RenameFile(source, target, isPosix: true);
+        var attributes = _client.GetAttributes(target);
+        Assert.IsTrue(attributes.OwnerCanRead);
+        Assert.IsFalse(attributes.OwnerCanWrite);
+        Assert.AreEqual("source", _client.ReadAllText(target));
+        Assert.ThrowsExactly<SftpPermissionDeniedException>(() => _client.WriteAllText(target, "blocked"));
+    }
+
+    [TestMethod]
     public void AccessAndModificationTimesRoundTripSeparately() {
         _client.WriteAllText("/file", "data");
         var attributes = _client.GetAttributes("/file");

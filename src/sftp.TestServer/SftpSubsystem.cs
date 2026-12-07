@@ -14,6 +14,11 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
 
     private readonly Dictionary<string, object> _handles = [];
     private int _nextHandle;
+    private byte[]? _reply;
+    private static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static bool SamePath(string? left, string right) => string.Equals(left, right, PathComparison);
+    private static bool Descendant(string path, string parent) => path.StartsWith(Path.TrimEndingDirectorySeparator(parent) + Path.DirectorySeparatorChar, PathComparison);
 
     public void Run() {
         byte[] lengthBytes = new byte[4];
@@ -31,13 +36,23 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
                 }
                 byte[] packet = new byte[length];
                 channel.Input.ReadExactly(packet);
-                Dispatch(packet);
+                byte[]? reply;
+                lock (options.NamespaceLock) {
+                    Dispatch(packet);
+                    reply = _reply;
+                    _reply = null;
+                }
+                // Sending may wait for the SSH channel window. Never hold the shared
+                // filesystem lock while waiting for a client to consume its response.
+                if (reply is not null) { channel.Write(reply); }
             }
 
         }
         finally {
-            foreach (object handle in _handles.Values) {
-                if (handle is FileHandle file) { options.OpenFiles.TryRemove(file.Stream, out _); file.Stream.Dispose(); }
+            lock (options.NamespaceLock) {
+                foreach (object handle in _handles.Values) {
+                    if (handle is FileHandle file) { options.OpenFiles.TryRemove(file.Stream, out _); file.Stream.Dispose(); }
+                }
             }
         }
 
@@ -275,7 +290,7 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
         try {
             uint creationMode = ReadCreationMode(reader, 0x1B6);
             if (!existed) { options.Permissions[local] = creationMode; }
-            var state = options.OpenFiles.Values.FirstOrDefault(state => state.Path == local) ?? new OpenFileState(local, Mode(local));
+            var state = options.OpenFiles.Values.FirstOrDefault(state => SamePath(state.Path, local)) ?? new OpenFileState(local, Mode(local));
             options.OpenFiles[stream] = state;
             SendHandle(id, new FileHandle(stream, (flags & FlagAppend) != 0, state));
         }
@@ -390,7 +405,7 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
         }
 
         File.Delete(local);
-        foreach (OpenFileState state in options.OpenFiles.Values.Where(state => state.Path == local)) { state.Path = null; }
+        foreach (OpenFileState state in options.OpenFiles.Values.Where(state => SamePath(state.Path, local))) { state.Path = null; }
         options.Permissions.TryRemove(local, out _);
         SendStatus(id, Ok, "");
     }
@@ -445,12 +460,14 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
         if (!Exists(source)) {
             throw new FileNotFoundException("No such file.");
         }
-        if (source == target && overwrite) { SendStatus(id, Ok, ""); return; }
+        if (SamePath(source, target) && overwrite) { SendStatus(id, Ok, ""); return; }
 
         // Version 3 RENAME fails when the target exists; posix-rename replaces it.
         if (Exists(target) && !overwrite) {
             throw new IOException("Target exists.");
         }
+        // OpenSSH maps rename(2)'s EINVAL for a descendant destination to BAD_MESSAGE.
+        if (Directory.Exists(source) && Descendant(target, source)) { throw new StatusException(BadMessage); }
 
         if (Directory.Exists(source)) {
             if (overwrite && File.Exists(target)) { throw new StatusException(NoSuchFile); }
@@ -466,19 +483,20 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
             else { File.Move(source, target, overwrite); }
         }
         foreach (OpenFileState state in options.OpenFiles.Values.Distinct()) {
-            if (state.Path == source || state.Path?.StartsWith(source + Path.DirectorySeparatorChar, StringComparison.Ordinal) == true) { state.Path = target + state.Path[source.Length..]; }
-            else if (state.Path == target) { state.Path = null; } // An overwritten inode remains alive through existing handles.
+            string? path = state.Path;
+            if (path is not null && (SamePath(path, source) || Descendant(path, source))) { state.Path = target + path[source.Length..]; }
+            else if (SamePath(path, target)) { state.Path = null; } // An overwritten inode remains alive through existing handles.
         }
         // Encoded Windows backing names belong to their virtual parent. Move the
         // lookup keys along with a renamed directory so its children keep their names.
         foreach (var pair in options.EncodedNames.ToArray()) {
-            if (pair.Key.Parent == source || pair.Key.Parent.StartsWith(source + Path.DirectorySeparatorChar, StringComparison.Ordinal)) {
+            if (SamePath(pair.Key.Parent, source) || Descendant(pair.Key.Parent, source)) {
                 options.EncodedNames.TryRemove(pair.Key, out _);
                 options.EncodedNames[(target + pair.Key.Parent[source.Length..], pair.Key.Name)] = pair.Value;
             }
         }
         foreach (var pair in options.OriginalNames.ToArray()) {
-            if (pair.Key.StartsWith(source + Path.DirectorySeparatorChar, StringComparison.Ordinal)) {
+            if (Descendant(pair.Key, source)) {
                 options.OriginalNames.TryRemove(pair.Key, out _);
                 options.OriginalNames[target + pair.Key[source.Length..]] = pair.Value;
             }
@@ -487,12 +505,12 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
 
         var storedPermissions = options.Permissions.ToArray();
         foreach (var pair in storedPermissions) {
-            if (pair.Key == target || pair.Key.StartsWith(target + Path.DirectorySeparatorChar, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) {
+            if (SamePath(pair.Key, target) || Descendant(pair.Key, target)) {
                 options.Permissions.TryRemove(pair.Key, out _);
             }
         }
         foreach (var pair in storedPermissions) {
-            if (pair.Key == source || pair.Key.StartsWith(source + Path.DirectorySeparatorChar, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) {
+            if (SamePath(pair.Key, source) || Descendant(pair.Key, source)) {
                 options.Permissions.TryRemove(pair.Key, out _);
                 options.Permissions[target + pair.Key[source.Length..]] = pair.Value;
             }
@@ -585,7 +603,7 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
         if ((mode & 0x8) != 0) { mode &= ~0x400u; } // Linux clears executable setgid too.
         if (local is not null) {
             options.Permissions[local] = mode;
-            foreach (OpenFileState state in options.OpenFiles.Values.Where(state => state.Path == local)) { state.Mode = mode; }
+            foreach (OpenFileState state in options.OpenFiles.Values.Where(state => SamePath(state.Path, local))) { state.Mode = mode; }
         }
         if (handleState is not null) { handleState.Mode = mode; }
     }
@@ -626,7 +644,7 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
         if ((flags & AttrPermissions) != 0) {
             uint mode = reader.ReadUInt32() & 0xFFF;
             if (local is not null) { options.Permissions[local] = mode; }
-            foreach (OpenFileState state in options.OpenFiles.Values.Where(state => local is not null && state.Path == local)) { state.Mode = mode; }
+            foreach (OpenFileState state in options.OpenFiles.Values.Where(state => local is not null && SamePath(state.Path, local))) { state.Mode = mode; }
             if (handle is not null) { handle.State.Mode = mode; }
         }
 
@@ -672,7 +690,7 @@ internal sealed class SftpSubsystem(Channel channel, ServerOptions options) {
         byte[] packet = new byte[4 + body.Length];
         BinaryPrimitives.WriteUInt32BigEndian(packet, (uint)body.Length);
         body.CopyTo(packet, 4);
-        channel.Write(packet);
+        _reply = packet;
     }
 
     private sealed record DirectoryListing(string Path, Queue<string> Entries);

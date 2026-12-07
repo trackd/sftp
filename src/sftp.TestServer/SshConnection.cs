@@ -20,6 +20,8 @@ internal sealed class SshConnection : IDisposable {
     private readonly NetworkStream _stream;
     private readonly ServerOptions _options;
     private readonly Lock _sendLock = new();
+    private readonly Queue<byte[]> _deferredPackets = new();
+    private bool _keyExchangeInProgress;
     private readonly ConcurrentDictionary<uint, Channel> _channels = new();
     private byte[] _sessionId = [];
     private string _clientVersion = "";
@@ -142,6 +144,12 @@ internal sealed class SshConnection : IDisposable {
 
     internal void SendPacket(byte[] payload) {
         lock (_sendLock) {
+            // Channel workers must not insert application traffic between KEXINIT
+            // and NEWKEYS. Defer it rather than blocking a worker needed by shutdown.
+            if (_keyExchangeInProgress && payload[0] >= 50) {
+                _deferredPackets.Enqueue(payload);
+                return;
+            }
             int block = _encrypt is null ? 8 : 16;
             // Without encryption the length field counts toward block alignment; with AES-GCM it does not.
             int lengthCounted = _encrypt is null ? 4 : 0;
@@ -247,7 +255,10 @@ internal sealed class SshConnection : IDisposable {
             .Boolean(false)
             .UInt32(0)
             .ToArray();
-        SendPacket(_serverKexInit);
+        lock (_sendLock) {
+            _keyExchangeInProgress = true;
+            SendPacket(_serverKexInit);
+        }
     }
 
     private void KeyExchange(byte[] clientPublic) {
@@ -281,25 +292,41 @@ internal sealed class SshConnection : IDisposable {
             .String("ecdsa-sha2-nistp256")
             .Binary(new SshWriter().MPInt(signature.AsSpan(0, 32)).MPInt(signature.AsSpan(32, 32)).ToArray())
             .ToArray();
-        SendPacket(new SshWriter()
-            .Byte(SshMessage.KexEcdhReply)
-            .Binary(hostKey)
-            .Binary(serverPublic)
-            .Binary(signatureBlob)
-            .ToArray());
-        SendPacket([SshMessage.NewKeys]);
-
         byte[] Derive(char letter) => SHA256.HashData([.. sharedSecret, .. exchangeHash, (byte)letter, .. _sessionId]);
-        _decryptNonce = Derive('A')[..12];
-        _encryptNonce = Derive('B')[..12];
-        // The client switches keys after its own NEWKEYS, which arrives next; the first encrypted packet follows it.
-        byte[] newKeys = ReadPacket();
-        if (newKeys[0] != SshMessage.NewKeys) {
-            throw new IOException("Expected NEWKEYS.");
+        lock (_sendLock) {
+            SendPacket(new SshWriter()
+                .Byte(SshMessage.KexEcdhReply)
+                .Binary(hostKey)
+                .Binary(serverPublic)
+                .Binary(signatureBlob)
+                .ToArray());
+            SendPacket([SshMessage.NewKeys]);
+            // NEWKEYS itself uses the old outbound key and nonce. The next packet
+            // uses the new pair; switching both under the send lock is atomic.
+            _encrypt?.Dispose();
+            _encrypt = new AesGcm(Derive('D'), 16);
+            _encryptNonce = Derive('B')[..12];
         }
 
-        _decrypt = new AesGcm(Derive('C'), 16);
-        _encrypt = new AesGcm(Derive('D'), 16);
+        var pending = new List<byte[]>();
+        byte[] received;
+        while ((received = ReadPacket())[0] != SshMessage.NewKeys) {
+            // In-flight application packets still use the old receive state.
+            if (received[0] == SshMessage.Disconnect || received[0] is >= 20 and <= 49) {
+                throw new IOException("Expected NEWKEYS.");
+            }
+            pending.Add(received);
+        }
+        lock (_sendLock) {
+            _decrypt?.Dispose();
+            _decrypt = new AesGcm(Derive('C'), 16);
+            _decryptNonce = Derive('A')[..12];
+            _keyExchangeInProgress = false;
+            while (_deferredPackets.TryDequeue(out byte[]? packet)) { SendPacket(packet); }
+        }
+        foreach (byte[] packet in pending) {
+            if (!Handle(packet)) { throw new IOException("Connection closed during key exchange."); }
+        }
     }
 
     // ---------------------------------------------------------------- authentication

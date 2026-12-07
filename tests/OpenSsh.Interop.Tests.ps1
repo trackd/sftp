@@ -37,4 +37,39 @@ Describe 'OpenSSH client interoperability' -Tag Interop -Skip:$skipOpenSsh {
         [IO.File]::ReadAllText($download) | Should -BeExactly 'OpenSSH SFTP payload'
         Test-Path -LiteralPath (Join-Path $testServer.Root 'native') | Should -BeFalse
     }
+
+    It 'Preserves transfer data through repeated OpenSSH rekeys' {
+        $source = Join-Path $TestDrive 'rekey-source.bin'
+        $download = Join-Path $TestDrive 'rekey-download.bin'
+        [IO.File]::WriteAllBytes($source, [Security.Cryptography.RandomNumberGenerator]::GetBytes(512KB))
+        $batch = Join-Path $TestDrive 'rekey-batch.txt'
+        @(
+            ('put "{0}" /rekey.bin' -f $source.Replace('\', '/'))
+            ('get /rekey.bin "{0}"' -f $download.Replace('\', '/'))
+            'rm /rekey.bin'
+        ) | Set-Content -LiteralPath $batch
+        $clientPath = (Get-Command sftp -CommandType Application | Select-Object -First 1).Source
+        $startInfo = [Diagnostics.ProcessStartInfo]::new($clientPath)
+        $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        foreach ($argument in ($options + @('-vv', '-o', 'RekeyLimit=16K', '-P', "$($testServer.Port)", '-b', $batch, "tester@$($testServer.HostName)"))) {
+            $startInfo.ArgumentList.Add($argument)
+        }
+        $client = [Diagnostics.Process]::Start($startInfo)
+        try {
+            $stdout = $client.StandardOutput.ReadToEndAsync()
+            $stderr = $client.StandardError.ReadToEndAsync()
+            $client.WaitForExit(30000) | Should -BeTrue -Because 'the rekey transfer must finish within 30 seconds'
+            $diagnostics = $stderr.GetAwaiter().GetResult()
+            $null = $stdout.GetAwaiter().GetResult()
+            $client.ExitCode | Should -Be 0 -Because $diagnostics
+            ([regex]::Matches($diagnostics, 'SSH2_MSG_NEWKEYS received')).Count | Should -BeGreaterThan 2
+        }
+        finally {
+            if (-not $client.HasExited) { $client.Kill($true); $client.WaitForExit() }
+            $client.Dispose()
+        }
+        (Get-FileHash -LiteralPath $download).Hash | Should -Be (Get-FileHash -LiteralPath $source).Hash
+    }
 }

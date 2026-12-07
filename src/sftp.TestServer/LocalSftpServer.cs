@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 namespace sftp.TestServer;
 
 internal sealed class ServerOptions {
+    public Lock NamespaceLock { get; } = new();
     public required string Root { get; init; }
     public required string User { get; init; }
     public string? Password { get; init; }

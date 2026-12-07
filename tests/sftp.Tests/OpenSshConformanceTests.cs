@@ -20,7 +20,7 @@ public sealed class OpenSshConformanceTests {
             "backslash-name", "unknown-extension", "readlink-regular-file", "setstat-directory-size", "zero-read", "directory-handle-attributes",
             "path-names", "creation-ignores-other-attributes", "large-read", "append-multiple-writes", "fsetstat-after-chmod", "rename-encoded-directory",
             "read-cap", "invalid-offset", "zero-read-writeonly-handle", "overwritten-open-handle", "special-bits-after-write", "setgid-directory-inheritance",
-            "missing-dotdot", "denied-dotdot", "rename-types", "empty-paths",
+            "missing-dotdot", "denied-dotdot", "rename-types", "empty-paths", "rename-descendant",
         }) { yield return new object[] { scenario }; }
     }
 
@@ -66,6 +66,17 @@ public sealed class OpenSshConformanceTests {
             return;
         }
         switch (scenario) {
+            case "rename-descendant":
+                c.Mkdir("source");
+                c.Mkdir("source/child");
+                c.Seed("source/keep");
+                c.Rename("source", "source/child", true);
+                c.Rename("source", "source/missing", true);
+                c.Rename("source", "source/child");
+                c.Rename("source", "source/missing");
+                c.Stat("child-preserved", "source/child");
+                c.Stat("file-preserved", "source/keep");
+                break;
             case "missing-dotdot":
                 c.Seed("file");
                 c.Stat("through-missing", "missing/../file");
