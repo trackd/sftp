@@ -16,5 +16,6 @@
     <PackageReference Include="System.Management.Automation" Version="7.6.9" PrivateAssets="all"
       ExcludeAssets="runtime" />
     <ProjectReference Include="../sftp.ALC/sftp.ALC.csproj" />
+    <ProjectReference Include="../sftp.TestServer/sftp.TestServer.csproj" />
   </ItemGroup>
 </Project>

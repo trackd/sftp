@@ -3,10 +3,12 @@ using System.Security;
 
 namespace sftp.Commands;
 /// <summary>
-/// Transfer commands that can also connect for a single run: with -HostName they open their own session,
+/// Commands that can also connect for a single run: with -HostName they open their own session,
 /// use it for the whole pipeline and close it when they finish, fail or are stopped.
 /// </summary>
 public abstract class SftpTransferCommand : SftpCommand {
+    /// <summary>Whether a temporary connection needs the SFTP subsystem.</summary>
+    protected virtual bool ConnectSftp => true;
     /// <summary>
     /// Connect to this server for this command only, instead of using an open session: a name, an IP address or
     /// a Host alias from ~/.ssh/config, optionally as user@host.
@@ -38,6 +40,11 @@ public abstract class SftpTransferCommand : SftpCommand {
     [ValidateNotNullOrEmpty]
     public string[] KeyFile { get; set; } = [];
 
+    /// <summary>Private keys as text, with -HostName.</summary>
+    [Parameter]
+    [ValidateNotNullOrEmpty]
+    public SecureString[] PrivateKey { get; set; } = [];
+
     /// <summary>The passphrase for encrypted private keys, with -HostName.</summary>
     [Parameter]
     public SecureString? KeyPassphrase { get; set; }
@@ -57,8 +64,28 @@ public abstract class SftpTransferCommand : SftpCommand {
     [Parameter]
     public SwitchParameter SkipHostKeyCheck { get; set; }
 
+    /// <summary>The OpenSSH client configuration file, with -HostName.</summary>
+    [Parameter]
+    [ValidateNotNullOrEmpty]
+    public string? ConfigFile { get; set; }
+
+    /// <summary>Do not read the OpenSSH client configuration, with -HostName.</summary>
+    [Parameter]
+    public SwitchParameter IgnoreSshConfig { get; set; }
+
+    /// <summary>Seconds to wait for connection and authentication, with -HostName.</summary>
+    [Parameter]
+    [ValidateRange(1, 3600)]
+    public int ConnectTimeout { get; set; } = 30;
+
+    /// <summary>Seconds between keep-alive messages; zero disables them, with -HostName.</summary>
+    [Parameter]
+    [ValidateRange(0, 3600)]
+    public int KeepAliveInterval { get; set; }
+
     private static readonly string[] ConnectionParameters =
-        [nameof(Port), nameof(Credential), nameof(UserName), nameof(KeyFile), nameof(KeyPassphrase), nameof(HostKeyFingerprint), nameof(KnownHostsFile), nameof(SkipHostKeyCheck)];
+        [nameof(Port), nameof(Credential), nameof(UserName), nameof(KeyFile), nameof(PrivateKey), nameof(KeyPassphrase), nameof(HostKeyFingerprint), nameof(KnownHostsFile), nameof(SkipHostKeyCheck),
+            nameof(ConfigFile), nameof(IgnoreSshConfig), nameof(ConnectTimeout), nameof(KeepAliveInterval)];
 
     /// <inheritdoc/>
     protected override void BeginProcessing() {
@@ -98,14 +125,19 @@ public abstract class SftpTransferCommand : SftpCommand {
             Credential = Credential,
             UserName = UserName,
             KeyFile = KeyFile,
+            PrivateKey = PrivateKey,
             KeyPassphrase = KeyPassphrase,
             HostKeyFingerprint = HostKeyFingerprint,
             KnownHostsFile = KnownHostsFile,
             SkipHostKeyCheck = SkipHostKeyCheck,
+            ConfigFile = ConfigFile,
+            IgnoreSshConfig = IgnoreSshConfig.IsPresent,
+            ConnectTimeout = MyInvocation.BoundParameters.ContainsKey(nameof(ConnectTimeout)) ? ConnectTimeout : null,
+            KeepAliveInterval = MyInvocation.BoundParameters.ContainsKey(nameof(KeepAliveInterval)) ? KeepAliveInterval : null,
         };
         SftpSession session;
         try {
-            session = new SessionConnector(SessionState, WriteVerbose, WriteWarning).Connect(options, PipelineStopToken);
+            session = new SessionConnector(SessionState, WriteVerbose, WriteWarning).Connect(options, PipelineStopToken, ConnectSftp);
         }
         catch (SessionConnectException error) {
             FlushVerbose();

@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/sftp.TestServer/sftp.TestServer.csproj" />
     <Project Path="src/sftp.ALC/sftp.ALC.csproj" />
     <Project Path="src/sftp/sftp.csproj" />
   </Folder>

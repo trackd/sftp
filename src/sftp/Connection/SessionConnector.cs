@@ -24,7 +24,7 @@ internal sealed class SessionConnector(SessionState state, Action<string> verbos
     private string DefaultKeyFolder => state.Path.GetUnresolvedProviderPathFromPSPath("~/.ssh");
 
     /// <summary>Connects and returns the open session; throws <see cref="SessionConnectException"/> on failure.</summary>
-    public SftpSession Connect(ConnectOptions options, CancellationToken cancellationToken) {
+    public SftpSession Connect(ConnectOptions options, CancellationToken cancellationToken, bool connectSftp = true) {
         ResolveTarget(options);
         HostKeyVerifier verifier = CreateVerifier(options, out bool skipHostKeyCheck);
         string user = _user;
@@ -58,7 +58,7 @@ internal sealed class SessionConnector(SessionState state, Action<string> verbos
             var connection = new ConnectionInfo(_host, _port, user, [.. methods]) {
                 Timeout = TimeSpan.FromSeconds(timeout),
             };
-            session = new SftpSession(connection, verifier);
+            session = new SftpSession(connection, verifier, connectSftp);
             if (options.OperationTimeout > 0) {
                 session.Client.OperationTimeout = TimeSpan.FromSeconds(options.OperationTimeout);
             }
@@ -206,7 +206,7 @@ internal sealed class SessionConnector(SessionState state, Action<string> verbos
                 resolved = privateKey;
             }
 
-            sources.Add(Load(() => new PrivateKeyFile(resolved, passphrase), resolved));
+            sources.Add(Load(() => OpenKeyFile(resolved, passphrase), resolved));
         }
 
         foreach (SecureString key in options.PrivateKey) {
@@ -214,6 +214,7 @@ internal sealed class SessionConnector(SessionState state, Action<string> verbos
             if (KeyFiles.IsPublicKeyText(text)) {
                 throw new KeyFileException("-PrivateKey contains a public key. Pass the private key instead.", "-PrivateKey");
             }
+            RequirePkcs8Passphrase(text, passphrase);
 
             var stream = new MemoryStream(Encoding.UTF8.GetBytes(text));
             owned.Add(stream);
@@ -247,7 +248,7 @@ internal sealed class SessionConnector(SessionState state, Action<string> verbos
 
         PrivateKeyFile? key = null;
         try {
-            key = new PrivateKeyFile(path, passphrase);
+            key = OpenKeyFile(path, passphrase);
         }
         catch (Exception error) when (error is SshException or IOException or UnauthorizedAccessException or ArgumentException) {
             verbose($"Skipping key '{path}': {error.Message}");
@@ -256,6 +257,22 @@ internal sealed class SessionConnector(SessionState state, Action<string> verbos
         if (key is not null) {
             verbose($"Trying key '{path}'.");
             yield return key;
+        }
+    }
+
+    private static PrivateKeyFile OpenKeyFile(string path, string? passphrase) {
+        if (string.IsNullOrEmpty(passphrase)) {
+            using var reader = File.OpenText(path);
+            RequirePkcs8Passphrase(reader.ReadLine() ?? "", passphrase);
+        }
+        return new PrivateKeyFile(path, passphrase);
+    }
+
+    private static void RequirePkcs8Passphrase(string text, string? passphrase) {
+        // SSH.NET attempts to decrypt PKCS#8 with an empty password instead of raising
+        // its usual missing-passphrase exception. Keep our public error consistent.
+        if (string.IsNullOrEmpty(passphrase) && text.TrimStart().StartsWith("-----BEGIN ENCRYPTED PRIVATE KEY-----", StringComparison.Ordinal)) {
+            throw new SshPassPhraseNullOrEmptyException();
         }
     }
 

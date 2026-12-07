@@ -3,7 +3,7 @@
 Start the bundled SSH/SFTP test server for the integration tests.
 .DESCRIPTION
 Builds tests/sftp.TestServer (a small, test-only server with no dependencies), generates ECDSA
-client keys with ssh-keygen and starts the server on a free loopback port. Returns the connection
+client keys with .NET and starts the server on a free loopback port. Returns the connection
 details and the server process. Stop the server with -Stop, or by disposing the returned process.
 No Docker or system SSH service is needed.
 .PARAMETER Root
@@ -14,6 +14,8 @@ Start the server without the posix-rename@openssh.com extension, to test the ren
 Start the server without the statvfs@openssh.com extension, to test servers that cannot report disk space.
 .PARAMETER Stop
 Stop a server previously returned by this script.
+.PARAMETER NoSftp
+Disable the SFTP subsystem to verify commands that only need SSH.
 .PARAMETER Server
 The object this script returned, for -Stop.
 .EXAMPLE
@@ -32,6 +34,8 @@ param(
     [switch]$NoPosixRename,
     [Parameter(ParameterSetName = 'Start')]
     [switch]$NoStatVfs,
+    [Parameter(ParameterSetName = 'Start')]
+    [switch]$NoSftp,
     [Parameter(Mandatory, ParameterSetName = 'Stop')]
     [switch]$Stop,
     [Parameter(Mandatory, ParameterSetName = 'Stop')]
@@ -49,8 +53,8 @@ if ($Stop) {
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $serverOutput = Join-Path $projectRoot 'artifacts' 'testserver'
-$serverDll = Join-Path $serverOutput 'sftp.TestServer.dll'
-$serverSources = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'sftp.TestServer') -File -Recurse | Where-Object FullName -NotMatch '[\\/](bin|obj)[\\/]'
+$serverDll = Join-Path $serverOutput 'sftp.TestServer.Host.dll'
+$serverSources = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'sftp.TestServer'), (Join-Path $projectRoot 'src/sftp.TestServer') -File -Recurse | Where-Object FullName -NotMatch '[\\/](bin|obj)[\\/]'
 if (-not (Test-Path -LiteralPath $serverDll) -or ($serverSources | Where-Object LastWriteTimeUtc -GT (Get-Item -LiteralPath $serverDll).LastWriteTimeUtc)) {
     $build = & dotnet build (Join-Path $PSScriptRoot 'sftp.TestServer' 'sftp.TestServer.csproj') --configuration Release --nologo --verbosity quiet --output $serverOutput 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Test server build failed:`n$($build -join "`n")" }
@@ -64,20 +68,15 @@ $null = New-Item -ItemType Directory -Path (Join-Path $Root 'upload') -Force
 $keyFile = Join-Path $work 'id_ecdsa'
 $encryptedKeyFile = Join-Path $work 'id_ecdsa_encrypted'
 $keyPassphrase = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(12))
-foreach ($key in @(@($keyFile, ''), @($encryptedKeyFile, $keyPassphrase))) {
-    & ssh-keygen -q -t ecdsa -b 256 -C sftp-module-tests -f $key[0] -N $key[1]
-    if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen failed.' }
-}
-$authorized = Join-Path $work 'authorized_keys'
-Get-Content -LiteralPath "$keyFile.pub", "$encryptedKeyFile.pub" | Set-Content -LiteralPath $authorized
 $password = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(18))
 
 $start = [Diagnostics.ProcessStartInfo]::new((Get-Command dotnet).Source)
-foreach ($argument in @($serverDll, '--root', $Root, '--user', 'tester', '--password', $password, '--authorized-key', $authorized)) {
+foreach ($argument in @($serverDll, '--root', $Root, '--user', 'tester', '--password', $password, '--client-key-directory', $work, '--key-passphrase', $keyPassphrase)) {
     $start.ArgumentList.Add($argument)
 }
 if ($NoPosixRename) { $start.ArgumentList.Add('--no-posix-rename') }
 if ($NoStatVfs) { $start.ArgumentList.Add('--no-statvfs') }
+if ($NoSftp.IsPresent) { $start.ArgumentList.Add('--no-sftp') }
 $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
 $start.UseShellExecute = $false

@@ -20,6 +20,16 @@ internal static class Scp {
         }
 
         switch (words.FirstOrDefault()) {
+            case "stream-test":
+                return channel => {
+                    byte[] bytes = Encoding.UTF8.GetBytes("ready café 🌍\n");
+                    channel.Write(bytes.AsSpan(0, 10));
+                    channel.Write(bytes.AsSpan(10));
+                    channel.WriteError("warning café 🌍\n");
+                    Thread.Sleep(TimeSpan.FromSeconds(3));
+                    channel.Write("done\n"u8);
+                    channel.Exit(0);
+                };
             // A few commands so Invoke-SshCommand can be tested: output, errors and exit codes.
             case "echo":
                 return channel => {
@@ -36,6 +46,11 @@ internal static class Scp {
             case "pwd":
                 return channel => {
                     channel.Write("/\n"u8);
+                    channel.Exit(0);
+                };
+            case "sleep" when words.Count == 2 && int.TryParse(words[1], NumberStyles.None, CultureInfo.InvariantCulture, out int seconds) && seconds is >= 0 and <= 30:
+                return channel => {
+                    Thread.Sleep(TimeSpan.FromSeconds(seconds));
                     channel.Exit(0);
                 };
         }
@@ -75,11 +90,19 @@ internal static class Scp {
                 }
             }
             else if (part != ".") {
+                if (part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) { throw new IOException("Invalid path component."); }
                 parts.Add(part);
             }
         }
 
-        return parts.Count == 0 ? root : Path.Join([root, .. parts]);
+        string local = root;
+        foreach (string part in parts) {
+            local = Path.Join(local, part);
+            if ((File.Exists(local) || Directory.Exists(local)) && (File.GetAttributes(local) & FileAttributes.ReparsePoint) != 0) {
+                throw new IOException("Symbolic links and reparse points are not supported.");
+            }
+        }
+        return local;
     }
 
     private static void Receive(Channel channel, string target) {
@@ -92,27 +115,31 @@ internal static class Scp {
 
             switch (line[0]) {
                 case 'C': {
-                    string[] fields = line[1..].Split(' ', 3);
-                    long size = long.Parse(fields[1], CultureInfo.InvariantCulture);
-                    string file = Directory.Exists(target) ? Path.Join(target, fields[2]) : target;
-                    channel.Write([0]);
-                    using (var stream = new FileStream(file, FileMode.Create, FileAccess.Write)) {
-                        byte[] buffer = new byte[32 * 1024];
-                        while (size > 0) {
-                            int read = channel.Input.Read(buffer.AsSpan(0, (int)Math.Min(buffer.Length, size)));
-                            if (read == 0) {
-                                throw new EndOfStreamException();
-                            }
-
-                            stream.Write(buffer, 0, read);
-                            size -= read;
+                        string[] fields = line[1..].Split(' ', 3);
+                        long size = long.Parse(fields[1], CultureInfo.InvariantCulture);
+                        if (size < 0 || fields[2] is "." or ".." || fields[2].Contains('/') || fields[2].Contains('\\') || fields[2].IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) {
+                            throw new IOException("Invalid SCP file record.");
                         }
-                    }
+                        string file = Directory.Exists(target) ? Path.Join(target, fields[2]) : target;
+                        if (File.Exists(file) && (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) { throw new IOException("Symbolic links are not supported."); }
+                        channel.Write([0]);
+                        using (var stream = new FileStream(file, FileMode.Create, FileAccess.Write)) {
+                            byte[] buffer = new byte[32 * 1024];
+                            while (size > 0) {
+                                int read = channel.Input.Read(buffer.AsSpan(0, (int)Math.Min(buffer.Length, size)));
+                                if (read == 0) {
+                                    throw new EndOfStreamException();
+                                }
 
-                    channel.Input.ReadByte();
-                    channel.Write([0]);
-                    break;
-                }
+                                stream.Write(buffer, 0, read);
+                                size -= read;
+                            }
+                        }
+
+                        channel.Input.ReadByte();
+                        channel.Write([0]);
+                        break;
+                    }
                 case 'T' or 'D' or 'E':
                     channel.Write([0]);
                     break;
@@ -179,37 +206,37 @@ internal static class Scp {
             char c = command[i];
             switch (c) {
                 case '\'': {
-                    int end = command.IndexOf('\'', i + 1);
-                    if (end < 0) {
-                        return null;
-                    }
-
-                    current.Append(command, i + 1, end - i - 1);
-                    i = end;
-                    inWord = true;
-                    break;
-                }
-                case '"': {
-                    i++;
-                    while (i < command.Length && command[i] != '"') {
-                        if (command[i] == '\\' && i + 1 < command.Length && "\"\\$`".Contains(command[i + 1], StringComparison.Ordinal)) {
-                            i++;
-                        }
-                        else if (command[i] is '$' or '`') {
+                        int end = command.IndexOf('\'', i + 1);
+                        if (end < 0) {
                             return null;
                         }
 
-                        current.Append(command[i]);
+                        current.Append(command, i + 1, end - i - 1);
+                        i = end;
+                        inWord = true;
+                        break;
+                    }
+                case '"': {
                         i++;
-                    }
+                        while (i < command.Length && command[i] != '"') {
+                            if (command[i] == '\\' && i + 1 < command.Length && "\"\\$`".Contains(command[i + 1], StringComparison.Ordinal)) {
+                                i++;
+                            }
+                            else if (command[i] is '$' or '`') {
+                                return null;
+                            }
 
-                    if (i >= command.Length) {
-                        return null;
-                    }
+                            current.Append(command[i]);
+                            i++;
+                        }
 
-                    inWord = true;
-                    break;
-                }
+                        if (i >= command.Length) {
+                            return null;
+                        }
+
+                        inWord = true;
+                        break;
+                    }
                 case '\\' when i + 1 < command.Length:
                     current.Append(command[++i]);
                     inWord = true;

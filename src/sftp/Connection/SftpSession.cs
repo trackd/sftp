@@ -6,14 +6,16 @@ namespace sftp;
 public sealed class SftpSession : IDisposable {
     private readonly ConnectionInfo _connection;
     private readonly HostKeyVerifier _verifier;
+    private readonly bool _connectSftp;
     private ScpClient? _scp;
     private SshClient? _ssh;
     private SessionRegistry? _registry;
     private bool _disposed;
 
-    internal SftpSession(ConnectionInfo connection, HostKeyVerifier verifier) {
+    internal SftpSession(ConnectionInfo connection, HostKeyVerifier verifier, bool connectSftp = true) {
         _connection = connection;
         _verifier = verifier;
+        _connectSftp = connectSftp;
         HostKeyVerifier.Restrict(connection.HostKeyAlgorithms, verifier.KeyTypes);
         VerboseCapture.EnsureInitialized();
         Client = new SftpClient(connection);
@@ -39,10 +41,10 @@ public sealed class SftpSession : IDisposable {
     public SshHostKey? HostKey { get; private set; }
 
     /// <summary>True while the SFTP connection is open.</summary>
-    public bool IsConnected => !_disposed && Client.IsConnected;
+    public bool IsConnected => !_disposed && (_connectSftp ? Client.IsConnected : _ssh?.IsConnected == true);
 
     /// <summary>The remote working directory that relative paths resolve against.</summary>
-    public string WorkingDirectory => IsConnected ? Client.WorkingDirectory : "";
+    public string WorkingDirectory => _connectSftp && IsConnected ? Client.WorkingDirectory : "";
 
     /// <summary>When the session was opened.</summary>
     public DateTime ConnectedAt { get; private set; }
@@ -130,9 +132,10 @@ public sealed class SftpSession : IDisposable {
     }
 
     internal void Connect(CancellationToken cancellationToken) {
-        Client.ConnectAsync(cancellationToken).GetAwaiter().GetResult();
+        if (_connectSftp) { Client.ConnectAsync(cancellationToken).GetAwaiter().GetResult(); }
+        else { GetSshClient(cancellationToken); }
         ConnectedAt = DateTime.Now;
-        HomeDirectory = Client.WorkingDirectory;
+        HomeDirectory = _connectSftp ? Client.WorkingDirectory : "";
     }
 
     /// <summary>Returns an SCP client on a second connection with the same credentials and host key check.</summary>
@@ -151,14 +154,15 @@ public sealed class SftpSession : IDisposable {
     }
 
     /// <summary>Returns an SSH client for running commands, on its own connection with the same credentials and host key check.</summary>
-    internal SshClient GetSshClient() {
+    internal SshClient GetSshClient(CancellationToken cancellationToken = default) {
         if (_ssh is null) {
             _ssh = new SshClient(_connection);
+            _ssh.KeepAliveInterval = Client.KeepAliveInterval;
             _ssh.HostKeyReceived += OnHostKeyReceived;
         }
 
         if (!_ssh.IsConnected) {
-            _ssh.Connect();
+            _ssh.ConnectAsync(cancellationToken).GetAwaiter().GetResult();
         }
 
         return _ssh;

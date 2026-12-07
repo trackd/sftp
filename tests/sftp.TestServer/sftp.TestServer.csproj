@@ -1,13 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- A minimal SSH/SFTP/SCP server for the integration tests. Test-only: never packaged, no dependencies. -->
+  <!-- Standalone integration-test host for the same server shipped with the module. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AssemblyName>sftp.TestServer.Host</AssemblyName>
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/sftp.TestServer/sftp.TestServer.csproj" />
+  </ItemGroup>
 
 </Project>

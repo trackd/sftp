@@ -1,22 +1,5 @@
-using System.Net;
-using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Text.Json;
-
-namespace sftp.TestServer;
-
-/// <summary>Settings shared by all connections.</summary>
-internal sealed class ServerOptions {
-    public required string Root { get; init; }
-    public required string User { get; init; }
-    public string? Password { get; init; }
-    public required IReadOnlyList<byte[]> AuthorizedKeys { get; init; }
-    public bool PosixRename { get; init; } = true;
-    public bool StatVfs { get; init; } = true;
-    public System.Collections.Concurrent.ConcurrentDictionary<string, uint> Permissions { get; } = new(StringComparer.Ordinal);
-    public required ECDsa HostKey { get; init; }
-    public required byte[] HostKeyBlob { get; init; }
-}
+using sftp.TestServer;
 
 internal static class Program {
     /// <summary>
@@ -42,60 +25,41 @@ internal static class Program {
         }
 
         Directory.CreateDirectory(root);
-        var keys = new List<byte[]>();
-        if (arguments.TryGetValue("--authorized-key", out string? keyFile)) {
-            foreach (string line in File.ReadAllLines(keyFile)) {
-                string[] fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (fields.Length >= 2) {
-                    keys.Add(Convert.FromBase64String(fields[1]));
-                }
+        var keys = new List<string>();
+        if (arguments.TryGetValue("--authorized-key", out string? authorized)) {
+            keys.AddRange(File.ReadAllLines(authorized));
+        }
+        if (arguments.TryGetValue("--client-key-directory", out string? keyDirectory)) {
+            foreach (string name in new[] { "id_ecdsa", "id_ecdsa_encrypted" }) {
+                var key = LocalSftpServer.CreateClientKey(name.EndsWith("encrypted", StringComparison.Ordinal) ? arguments["--key-passphrase"] : null);
+                File.WriteAllText(Path.Join(keyDirectory, name), key.PrivateKey);
+                RestrictPrivateKey(Path.Join(keyDirectory, name));
+                File.WriteAllText(Path.Join(keyDirectory, name + ".pub"), key.PublicKey);
+                keys.Add(key.PublicKey);
             }
         }
-
-        var hostKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        ECParameters parameters = hostKey.ExportParameters(false);
-        byte[] hostKeyBlob = new SshWriter()
-            .String("ecdsa-sha2-nistp256")
-            .String("nistp256")
-            .Binary([0x04, .. parameters.Q.X!, .. parameters.Q.Y!])
-            .ToArray();
-        var options = new ServerOptions {
-            Root = Path.GetFullPath(root),
-            User = user,
-            Password = arguments.GetValueOrDefault("--password"),
-            AuthorizedKeys = keys,
-            PosixRename = !flags.Contains("--no-posix-rename"),
-            StatVfs = !flags.Contains("--no-statvfs"),
-            HostKey = hostKey,
-            HostKeyBlob = hostKeyBlob,
-        };
-
-        var listener = new TcpListener(IPAddress.Loopback, int.Parse(arguments.GetValueOrDefault("--port", "0"), System.Globalization.CultureInfo.InvariantCulture));
-        listener.Start();
-        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        string fingerprint = "ecdsa-sha2-nistp256 256 " + Convert.ToBase64String(SHA256.HashData(hostKeyBlob)).TrimEnd('=');
-        Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object> { ["port"] = port, ["fingerprint"] = fingerprint }));
+        using var server = LocalSftpServer.Start(root, user, arguments.GetValueOrDefault("--password"),
+            int.Parse(arguments.GetValueOrDefault("--port", "0"), System.Globalization.CultureInfo.InvariantCulture),
+            keys,
+            !flags.Contains("--no-posix-rename"), !flags.Contains("--no-statvfs"), !flags.Contains("--no-sftp"));
+        Console.WriteLine(JsonSerializer.Serialize(new { port = server.Port, fingerprint = server.HostKeyFingerprint }));
         Console.Out.Flush();
-
-        // Stop when the parent closes stdin (or the process is killed).
-        var shutdown = new Thread(() => {
-            Console.In.ReadToEnd();
-            listener.Stop();
-        }) { IsBackground = true };
-        shutdown.Start();
-
-        try {
-            while (true) {
-                Socket socket = listener.AcceptSocket();
-                socket.NoDelay = true;
-                var connection = new SshConnection(socket, options);
-                new Thread(connection.Run) { IsBackground = true, Name = "ssh connection" }.Start();
-            }
-        }
-        catch (SocketException) {
-            // Listener stopped.
-        }
-
+        Console.In.ReadToEnd();
         return 0;
+    }
+
+    private static void RestrictPrivateKey(string path) {
+        if (OperatingSystem.IsWindows()) {
+            var security = new System.Security.AccessControl.FileSecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            var owner = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+            security.SetOwner(owner);
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(owner,
+                System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            System.IO.FileSystemAclExtensions.SetAccessControl(new FileInfo(path), security);
+        }
+        else {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
     }
 }

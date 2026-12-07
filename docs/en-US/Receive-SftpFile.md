@@ -22,9 +22,10 @@ Downloads files from the server.
 ```
 Receive-SftpFile [-Path] <string[]> [[-Destination] <string>] [-Force] [-PreserveTimestamp]
  [-Recurse] [-HostName <string>] [-Port <int>] [-Credential <pscredential>] [-UserName <string>]
- [-KeyFile <string[]>] [-KeyPassphrase <securestring>] [-HostKeyFingerprint <string[]>]
- [-KnownHostsFile <string>] [-SkipHostKeyCheck] [-Session <SftpSession>] [-WhatIf] [-Confirm]
- [<CommonParameters>]
+ [-KeyFile <string[]>] [-PrivateKey <securestring[]>] [-KeyPassphrase <securestring>]
+ [-HostKeyFingerprint <string[]>] [-KnownHostsFile <string>] [-SkipHostKeyCheck]
+ [-ConfigFile <string>] [-IgnoreSshConfig] [-ConnectTimeout <int>] [-KeepAliveInterval <int>]
+ [-Session <SftpSession>] [-WhatIf] [-Confirm] [<CommonParameters>]
 ```
 
 ### LiteralPath
@@ -32,9 +33,10 @@ Receive-SftpFile [-Path] <string[]> [[-Destination] <string>] [-Force] [-Preserv
 ```
 Receive-SftpFile [[-Destination] <string>] -LiteralPath <string[]> [-SessionName <string>] [-Force]
  [-PreserveTimestamp] [-Recurse] [-HostName <string>] [-Port <int>] [-Credential <pscredential>]
- [-UserName <string>] [-KeyFile <string[]>] [-KeyPassphrase <securestring>]
- [-HostKeyFingerprint <string[]>] [-KnownHostsFile <string>] [-SkipHostKeyCheck]
- [-Session <SftpSession>] [-WhatIf] [-Confirm] [<CommonParameters>]
+ [-UserName <string>] [-KeyFile <string[]>] [-PrivateKey <securestring[]>]
+ [-KeyPassphrase <securestring>] [-HostKeyFingerprint <string[]>] [-KnownHostsFile <string>]
+ [-SkipHostKeyCheck] [-ConfigFile <string>] [-IgnoreSshConfig] [-ConnectTimeout <int>]
+ [-KeepAliveInterval <int>] [-Session <SftpSession>] [-WhatIf] [-Confirm] [<CommonParameters>]
 ```
 
 ## ALIASES
@@ -443,6 +445,111 @@ The user name for key login, with -HostName. Defaults to the user in -HostName o
 
 ```yaml
 Type: System.String
+DefaultValue: ''
+SupportsWildcards: false
+Aliases: []
+ParameterSets:
+- Name: (All)
+  Position: Named
+  IsRequired: false
+  ValueFromPipeline: false
+  ValueFromPipelineByPropertyName: false
+  ValueFromRemainingArguments: false
+DontShow: false
+AcceptedValues: []
+HelpMessage: ''
+```
+
+### -PrivateKey
+
+The private key itself, as a secure string, for example from a secret vault. Use instead of -KeyFile.
+
+```yaml
+Type: System.Security.SecureString[]
+DefaultValue: ''
+SupportsWildcards: false
+Aliases: []
+ParameterSets:
+- Name: (All)
+  Position: Named
+  IsRequired: false
+  ValueFromPipeline: false
+  ValueFromPipelineByPropertyName: false
+  ValueFromRemainingArguments: false
+DontShow: false
+AcceptedValues: []
+HelpMessage: ''
+```
+
+### -ConfigFile
+
+The OpenSSH client config file to read. The default is ~/.ssh/config.
+
+```yaml
+Type: System.String
+DefaultValue: ''
+SupportsWildcards: false
+Aliases: []
+ParameterSets:
+- Name: (All)
+  Position: Named
+  IsRequired: false
+  ValueFromPipeline: false
+  ValueFromPipelineByPropertyName: false
+  ValueFromRemainingArguments: false
+DontShow: false
+AcceptedValues: []
+HelpMessage: ''
+```
+
+### -IgnoreSshConfig
+
+Do not read ~/.ssh/config.
+
+```yaml
+Type: System.Management.Automation.SwitchParameter
+DefaultValue: ''
+SupportsWildcards: false
+Aliases: []
+ParameterSets:
+- Name: (All)
+  Position: Named
+  IsRequired: false
+  ValueFromPipeline: false
+  ValueFromPipelineByPropertyName: false
+  ValueFromRemainingArguments: false
+DontShow: false
+AcceptedValues: []
+HelpMessage: ''
+```
+
+### -ConnectTimeout
+
+How many seconds to wait for the server. The default is 30.
+
+```yaml
+Type: System.Int32
+DefaultValue: ''
+SupportsWildcards: false
+Aliases: []
+ParameterSets:
+- Name: (All)
+  Position: Named
+  IsRequired: false
+  ValueFromPipeline: false
+  ValueFromPipelineByPropertyName: false
+  ValueFromRemainingArguments: false
+DontShow: false
+AcceptedValues: []
+HelpMessage: ''
+```
+
+### -KeepAliveInterval
+
+Sends a keep-alive message every this many seconds, so long idle connections are not dropped. The default, 0, sends none.
+
+```yaml
+Type: System.Int32
 DefaultValue: ''
 SupportsWildcards: false
 Aliases: []

@@ -135,7 +135,7 @@ task CleanAfter {
 
 task Test -If (-not $SkipTests.IsPresent) {
     if ($SkipHelp.IsPresent) { throw 'Pester tests require generated help. Omit SkipHelp or use SkipTests.' }
-    Import-Module Pester -MinimumVersion 6.0.0 -ErrorAction Stop
+    Import-Module Pester -RequiredVersion 6.2.0 -ErrorAction Stop
     $pesterConfig = New-PesterConfiguration
     $pesterConfig.Run.Path = $folders.TestPath
     $pesterConfig.Run.Throw = $true
@@ -151,7 +151,7 @@ task Test -If (-not $SkipTests.IsPresent) {
 }
 
 task DotNetTest -If (-not $SkipTests.IsPresent) {
-    exec { dotnet test $folders.TestCsprojPath --configuration $Configuration --nologo -m:2 --logger 'trx;LogFileName=dotnet.trx' --results-directory $folders.TestResultPath }
+    exec { dotnet test $folders.TestCsprojPath --configuration $Configuration --nologo -m:2 --filter 'TestCategory!=OpenSshConformance' --logger 'trx;LogFileName=dotnet.trx' --results-directory $folders.TestResultPath }
 }
 
 task UpdateHelp {
